@@ -13,6 +13,7 @@ export const POST = withAdminOrVendorAuth(async (request: Request) => {
     await connectToDB();
 
     const orderData = await request.json();
+    console.log("ORDER ITEMS:", orderData.items);
     const result = await OrdersService.createOrder(orderData);
 
     if (!result.success) {

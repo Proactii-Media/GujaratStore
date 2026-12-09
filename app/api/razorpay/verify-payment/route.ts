@@ -1,8 +1,8 @@
+
 import { NextRequest, NextResponse } from "next/server";
 import { RazorpayService } from "@/services/razorpay.service";
 import { z } from "zod";
 
-// Request validation schema
 const verifyPaymentSchema = z.object({
   razorpay_order_id: z.string().min(1, "Razorpay order ID is required"),
   razorpay_payment_id: z.string().min(1, "Razorpay payment ID is required"),
@@ -12,44 +12,60 @@ const verifyPaymentSchema = z.object({
 
 export async function POST(request: NextRequest) {
   try {
-    // Parse and validate request body
     const body = await request.json();
     const validatedData = verifyPaymentSchema.parse(body);
 
-    // Verify payment signature
+    // 1. Verify Razorpay signature
     const verificationResult = RazorpayService.verifyPaymentSignature({
       razorpay_order_id: validatedData.razorpay_order_id,
       razorpay_payment_id: validatedData.razorpay_payment_id,
       razorpay_signature: validatedData.razorpay_signature,
     });
 
-    if (!verificationResult.success) {
+    if (!verificationResult.success || !verificationResult.data) {
       return NextResponse.json(
         {
           success: false,
-          error: verificationResult.message,
+          error: verificationResult.message || "Payment signature verification failed",
         },
         { status: 400 }
       );
     }
 
-    // Check if signature is valid
-    if (!verificationResult.data) {
+    // 2. Fetch actual Razorpay order
+    const orderDetails = await RazorpayService.fetchOrder(
+      validatedData.razorpay_order_id
+    );
+
+    if (!orderDetails.success || !orderDetails.data) {
       return NextResponse.json(
         {
           success: false,
-          error: "Payment signature verification failed",
+          error: "Failed to fetch Razorpay order details",
         },
         { status: 400 }
       );
     }
 
-    // Fetch payment details from Razorpay for additional validation
+    const razorpayOrder = orderDetails.data;
+
+    // 3. Check internal order ID
+    if (razorpayOrder.receipt !== validatedData.orderId) {
+      return NextResponse.json(
+        {
+          success: false,
+          error: "Order ID does not match",
+        },
+        { status: 400 }
+      );
+    }
+
+    // 4. Fetch actual payment details
     const paymentDetails = await RazorpayService.fetchPayment(
       validatedData.razorpay_payment_id
     );
 
-    if (!paymentDetails.success) {
+    if (!paymentDetails.success || !paymentDetails.data) {
       return NextResponse.json(
         {
           success: false,
@@ -59,22 +75,55 @@ export async function POST(request: NextRequest) {
       );
     }
 
-    // Check payment status
     const payment = paymentDetails.data;
-    if (payment.status !== "captured" && payment.status !== "authorized") {
+
+    // 5. Verify payment belongs to the same Razorpay order
+    if (payment.order_id !== validatedData.razorpay_order_id) {
       return NextResponse.json(
         {
           success: false,
-          error: `Payment not successful. Status: ${payment.status}`,
+          error: "Payment does not belong to this Razorpay order",
         },
         { status: 400 }
       );
     }
 
-    // Payment verification successful
-    // Note: For Razorpay payments, the order will be created after this verification
-    // The order creation happens in the frontend after successful verification
-    
+    // 6. Verify actual payment amount matches Razorpay order amount
+    if (payment.amount !== razorpayOrder.amount) {
+      return NextResponse.json(
+        {
+          success: false,
+          error: "Payment amount does not match the order amount",
+        },
+        { status: 400 }
+      );
+    }
+
+    // 7. Verify currency
+    if (
+      payment.currency !== "INR" ||
+      razorpayOrder.currency !== "INR"
+    ) {
+      return NextResponse.json(
+        {
+          success: false,
+          error: "Invalid payment currency",
+        },
+        { status: 400 }
+      );
+    }
+
+    // 8. Only captured payments are accepted
+    if (payment.status !== "captured") {
+      return NextResponse.json(
+        {
+          success: false,
+          error: `Payment not captured. Status: ${payment.status}`,
+        },
+        { status: 400 }
+      );
+    }
+
     return NextResponse.json(
       {
         success: true,
@@ -94,7 +143,6 @@ export async function POST(request: NextRequest) {
   } catch (error) {
     console.error("Verify payment error:", error);
 
-    // Handle validation errors
     if (error instanceof z.ZodError) {
       return NextResponse.json(
         {
@@ -112,7 +160,10 @@ export async function POST(request: NextRequest) {
     return NextResponse.json(
       {
         success: false,
-        error: error instanceof Error ? error.message : "Failed to verify payment",
+        error:
+          error instanceof Error
+            ? error.message
+            : "Failed to verify payment",
       },
       { status: 500 }
     );
